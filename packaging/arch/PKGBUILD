@@ -11,7 +11,7 @@ license=('MIT' 'OFL-1.1')
 # with rustup, or the lib32-rust-libs package with Arch's rust.
 makedepends=('cargo' 'glslang' 'lib32-glibc' 'lib32-gcc-libs')
 source=("$pkgbase-$pkgver.tar.gz::$url/archive/v$pkgver.tar.gz")
-sha256sums=('SKIP')
+sha256sums=('ea6f5b3c74cffcda9207c64b7cbf39ac1820140229eee40c870bf0f0f70015ad')
 
 prepare() {
     cd "$pkgbase-$pkgver"

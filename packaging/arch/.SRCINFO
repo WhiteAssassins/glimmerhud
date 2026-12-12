@@ -1,0 +1,30 @@
+pkgbase = glimmerhud
+	pkgdesc = Lightweight, discreet frame-time overlay for Vulkan/Proton
+	pkgver = 0.1.0
+	pkgrel = 1
+	url = https://github.com/WhiteAssassins/glimmerhud
+	arch = x86_64
+	license = MIT
+	license = OFL-1.1
+	makedepends = cargo
+	makedepends = glslang
+	makedepends = lib32-glibc
+	makedepends = lib32-gcc-libs
+	source = glimmerhud-0.1.0.tar.gz::https://github.com/WhiteAssassins/glimmerhud/archive/v0.1.0.tar.gz
+	sha256sums = ea6f5b3c74cffcda9207c64b7cbf39ac1820140229eee40c870bf0f0f70015ad
+
+pkgname = glimmerhud
+	depends = bash
+	depends = glibc
+	depends = libgcc
+	optdepends = libxcb: show/hide hotkey
+	optdepends = libxkbcommon: show/hide hotkey
+	optdepends = lib32-glimmerhud: overlay for 32-bit games
+
+pkgname = lib32-glimmerhud
+	pkgdesc = Lightweight, discreet frame-time overlay for Vulkan/Proton (32-bit)
+	depends = glimmerhud
+	depends = lib32-glibc
+	depends = lib32-gcc-libs
+	optdepends = lib32-libxcb: show/hide hotkey
+	optdepends = lib32-libxkbcommon: show/hide hotkey
