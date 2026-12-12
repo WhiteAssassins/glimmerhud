@@ -1,0 +1,18 @@
+[package]
+name = "glimmerhud"
+version = "0.1.0"
+edition = "2024"
+description = "Overlay de frame-time ligero y discreto para Vulkan/Proton en Linux"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+ash = "0.38"
+fontdue = "0.9.5"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
