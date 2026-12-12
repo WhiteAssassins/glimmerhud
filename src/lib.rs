@@ -585,7 +585,19 @@ unsafe extern "system" fn create_swapchain(
             // (every surface supports this usage, the spec guarantees it).
             ours.image_usage |= vk::ImageUsageFlags::COLOR_ATTACHMENT;
         }
-        let r = next(device, &ours, alloc, out);
+        let mut r = next(device, &ours, alloc, out);
+        let mut failed = unsupported;
+        if r != vk::Result::SUCCESS && ours.image_usage != ci.image_usage {
+            // A driver refused the extra usage anyway: create exactly what the game asked
+            // for, without the HUD. The failed call already retired oldSwapchain, and a
+            // retired swapchain must not be passed again.
+            let plain = vk::SwapchainCreateInfoKHR {
+                old_swapchain: vk::SwapchainKHR::null(),
+                ..ci
+            };
+            r = next(device, &plain, alloc, out);
+            failed = true;
+        }
         if r == vk::Result::SUCCESS {
             d.state.lock().unwrap().swapchains.push(Swapchain {
                 handle: (*out).as_raw(),
@@ -593,7 +605,7 @@ unsafe extern "system" fn create_swapchain(
                 color_space: ci.image_color_space,
                 extent: ci.image_extent,
                 overlay: None,
-                failed: unsupported,
+                failed,
                 stats: FrameStats::new(),
             });
         }
@@ -753,6 +765,82 @@ pub unsafe extern "system" fn glimmerhud_GetDeviceProcAddr(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    static CREATE_CALLS: Mutex<Vec<(u32, u64)>> = Mutex::new(Vec::new());
+    static ACCEPT_COLOR_ATTACHMENT: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(true);
+
+    unsafe extern "system" fn fake_create_swapchain(
+        _: vk::Device,
+        info: *const vk::SwapchainCreateInfoKHR<'_>,
+        _: *const vk::AllocationCallbacks<'_>,
+        out: *mut vk::SwapchainKHR,
+    ) -> vk::Result {
+        let info = unsafe { &*info };
+        CREATE_CALLS
+            .lock()
+            .unwrap()
+            .push((info.image_usage.as_raw(), info.old_swapchain.as_raw()));
+        let refused = info
+            .image_usage
+            .contains(vk::ImageUsageFlags::COLOR_ATTACHMENT)
+            && !ACCEPT_COLOR_ATTACHMENT.load(std::sync::atomic::Ordering::Relaxed);
+        if refused {
+            return vk::Result::ERROR_INITIALIZATION_FAILED;
+        }
+        let n = CREATE_CALLS.lock().unwrap().len() as u64;
+        unsafe { *out = vk::SwapchainKHR::from_raw(0x5C00 + n) };
+        vk::Result::SUCCESS
+    }
+
+    /// The swapchain gets COLOR_ATTACHMENT for the HUD; if the driver refuses it, the
+    /// game's own request is retried (without the retired oldSwapchain) and the HUD is
+    /// disabled on that swapchain.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri gives each function-pointer cast its own address")]
+    fn swapchain_usage_fallback() {
+        let table: &'static [usize; 1] = Box::leak(Box::new([0x5CA1]));
+        let device = vk::Device::from_raw(table.as_ptr() as u64);
+        let mut d = fake_device();
+        d.swapchain_fn = Some(ash::khr::swapchain::DeviceFn::load(|name| {
+            if name == c"vkCreateSwapchainKHR" {
+                fake_create_swapchain as *const c_void
+            } else {
+                std::ptr::null()
+            }
+        }));
+        DEVICES.insert(0x5CA1, d);
+        let ci = vk::SwapchainCreateInfoKHR {
+            image_usage: vk::ImageUsageFlags::TRANSFER_DST,
+            old_swapchain: vk::SwapchainKHR::from_raw(0x01D),
+            ..Default::default()
+        };
+        let create = |out: &mut vk::SwapchainKHR| unsafe {
+            create_swapchain(device, &ci, std::ptr::null(), out)
+        };
+        let both =
+            (vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::COLOR_ATTACHMENT).as_raw();
+
+        let mut out = vk::SwapchainKHR::null();
+        assert_eq!(create(&mut out), vk::Result::SUCCESS);
+        assert_eq!(*CREATE_CALLS.lock().unwrap(), [(both, 0x01D)]);
+
+        ACCEPT_COLOR_ATTACHMENT.store(false, std::sync::atomic::Ordering::Relaxed);
+        let mut refused = vk::SwapchainKHR::null();
+        assert_eq!(create(&mut refused), vk::Result::SUCCESS);
+        assert_eq!(
+            CREATE_CALLS.lock().unwrap()[1..],
+            [
+                (both, 0x01D),
+                (vk::ImageUsageFlags::TRANSFER_DST.as_raw(), 0)
+            ]
+        );
+
+        let d = DEVICES.remove(0x5CA1).unwrap();
+        let st = d.state.lock().unwrap();
+        let failed: Vec<(u64, bool)> = st.swapchains.iter().map(|s| (s.handle, s.failed)).collect();
+        assert_eq!(failed, [(out.as_raw(), false), (refused.as_raw(), true)]);
+    }
 
     unsafe extern "system" fn gipa_a(_: vk::Instance, _: *const c_char) -> vk::PFN_vkVoidFunction {
         None

@@ -254,6 +254,8 @@ pub struct Overlay {
     frames: Vec<Frame>,
     scratch: Box<QuadBlock>,
     scratch_generation: u64,
+    /// Wait-stage masks for the submit; grows to the largest semaphore count seen.
+    wait_stages: Vec<vk::PipelineStageFlags>,
     /// GPU timed out during setup: leak everything rather than free in-flight objects.
     leak: bool,
 }
@@ -323,6 +325,7 @@ impl Overlay {
             extent,
             brightness: brightness_for(color_space),
             scratch_generation: u64::MAX,
+            wait_stages: vec![vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT; 8],
             ..Default::default()
         };
         match unsafe { o.init(dev, set_loader_data, mem_props, queue, format, images) } {
@@ -903,18 +906,9 @@ impl Overlay {
             self.frames[i].generation = generation;
         }
 
-        const INLINE: usize = 8;
-        let stages_inline = [vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT; INLINE];
-        let stages_heap;
-        let stages = if wait.len() <= INLINE {
-            &stages_inline[..wait.len()]
-        } else {
-            stages_heap = vec![vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT; wait.len()];
-            &stages_heap[..]
-        };
         let submit = vk::SubmitInfo::default()
             .wait_semaphores(wait)
-            .wait_dst_stage_mask(stages)
+            .wait_dst_stage_mask(wait_stages(&mut self.wait_stages, wait.len()))
             .command_buffers(std::slice::from_ref(&f.cmd))
             .signal_semaphores(std::slice::from_ref(&f.done));
         unsafe { dev.queue_submit(queue, &[submit], vk::Fence::null())? };
@@ -959,6 +953,13 @@ unsafe fn write_quads(base: *mut u8, index: usize, block: &QuadBlock) {
     }
 }
 
+/// `n` COLOR_ATTACHMENT_OUTPUT masks, growing `buf` only past its largest size so far.
+fn wait_stages(buf: &mut Vec<vk::PipelineStageFlags>, n: usize) -> &[vk::PipelineStageFlags] {
+    let len = buf.len().max(n);
+    buf.resize(len, vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT);
+    &buf[..n]
+}
+
 fn color_range() -> vk::ImageSubresourceRange {
     vk::ImageSubresourceRange {
         aspect_mask: vk::ImageAspectFlags::COLOR,
@@ -1001,6 +1002,23 @@ impl Atlas {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wait_stages_grow_once_then_reuse() {
+        let mut buf = vec![vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT; 8];
+        assert_eq!(wait_stages(&mut buf, 0).len(), 0);
+        assert_eq!(wait_stages(&mut buf, 3).len(), 3);
+        let s = wait_stages(&mut buf, 12);
+        assert_eq!(s.len(), 12);
+        assert!(
+            s.iter()
+                .all(|&f| f == vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
+        );
+        let ptr = buf.as_ptr();
+        assert_eq!(wait_stages(&mut buf, 10).len(), 10);
+        assert_eq!(buf.as_ptr(), ptr, "no reallocation for smaller counts");
+        assert_eq!(buf.len(), 12);
+    }
 
     const CORNERS: [Corner; 4] = [
         Corner::TopLeft,

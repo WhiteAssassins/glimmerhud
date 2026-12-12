@@ -3,7 +3,7 @@
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{BufWriter, Write};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{LazyLock, mpsc};
 use std::time::{Duration, Instant};
 
 use crate::config::Field;
@@ -12,20 +12,36 @@ use crate::sensors::Snapshot;
 const REFRESH_EVERY: Duration = Duration::from_millis(500);
 
 /// One process-wide frame-time log (`GLIMMERHUD_LOG`), shared by every swapchain.
+/// Present threads only queue samples in memory; a writer thread formats and writes
+/// them, so a slow disk never stalls a frame.
 struct Log {
-    out: BufWriter<File>,
+    tx: mpsc::Sender<Vec<(f64, f32)>>,
     started: Instant,
 }
 
-static LOG: LazyLock<Option<Mutex<Log>>> = LazyLock::new(|| {
+static LOG: LazyLock<Option<Log>> = LazyLock::new(|| {
     let path = std::env::var_os("GLIMMERHUD_LOG")?;
-    let mut out = BufWriter::new(File::create(path).ok()?);
-    writeln!(out, "time_s,frametime_ms").ok()?;
-    Some(Mutex::new(Log {
-        out,
+    let out = BufWriter::new(File::create(path).ok()?);
+    let (tx, rx) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("glimmerhud-log".into())
+        .spawn(move || write_log(out, rx))
+        .ok()?;
+    Some(Log {
+        tx,
         started: Instant::now(),
-    }))
+    })
 });
+
+fn write_log(mut out: impl Write, batches: mpsc::Receiver<Vec<(f64, f32)>>) {
+    let _ = writeln!(out, "time_s,frametime_ms");
+    for batch in batches {
+        for (t, ms) in batch {
+            let _ = writeln!(out, "{t:.4},{ms:.3}");
+        }
+        let _ = out.flush();
+    }
+}
 
 pub struct FrameStats {
     last_present: Option<Instant>,
@@ -35,8 +51,11 @@ pub struct FrameStats {
     sum_ms: f32,
     max_ms: f32,
     hud: String,
+    next_hud: String,
     /// Bumped every time `hud` changes, so the overlay only re-uploads then.
     generation: u64,
+    /// Frame times waiting to be handed to the log writer.
+    log: Vec<(f64, f32)>,
     verbose: bool,
 }
 
@@ -49,7 +68,9 @@ impl FrameStats {
             sum_ms: 0.0,
             max_ms: 0.0,
             hud: String::with_capacity(128),
+            next_hud: String::with_capacity(128),
             generation: 0,
+            log: Vec::new(),
             verbose: std::env::var_os("GLIMMERHUD_VERBOSE").is_some_and(|v| v == "1"),
         }
     }
@@ -59,9 +80,7 @@ impl FrameStats {
         if let Some(ms) = self.record(now)
             && let Some(log) = LOG.as_ref()
         {
-            let mut log = log.lock().unwrap();
-            let t = (now - log.started).as_secs_f64();
-            let _ = writeln!(log.out, "{t:.4},{ms:.3}");
+            self.log.push(((now - log.started).as_secs_f64(), ms));
         }
         if self.due(now) {
             self.refresh(
@@ -82,6 +101,15 @@ impl FrameStats {
         Some(ms)
     }
 
+    /// The queued log samples, if any; the queue keeps its capacity.
+    fn take_log_batch(&mut self) -> Option<Vec<(f64, f32)>> {
+        if self.log.is_empty() {
+            return None;
+        }
+        let cap = self.log.capacity();
+        Some(std::mem::replace(&mut self.log, Vec::with_capacity(cap)))
+    }
+
     fn due(&self, now: Instant) -> bool {
         now - self.window_start >= REFRESH_EVERY
     }
@@ -100,14 +128,19 @@ impl FrameStats {
             let elapsed = (now - self.window_start).as_secs_f32();
             let fps = self.frames as f32 / elapsed;
             let avg = self.sum_ms / self.frames as f32;
-            compose(&mut self.hud, fields, fps, avg, snapshot);
-            self.generation += 1;
+            compose(&mut self.next_hud, fields, fps, avg, snapshot);
+            if self.next_hud != self.hud {
+                std::mem::swap(&mut self.hud, &mut self.next_hud);
+                self.generation += 1;
+            }
             if self.verbose {
                 eprintln!("glimmerhud: {} · max {:.2} ms", self.hud, self.max_ms);
             }
-            if let Some(log) = LOG.as_ref() {
-                let _ = log.lock().unwrap().out.flush();
-            }
+        }
+        if let Some(log) = LOG.as_ref()
+            && let Some(batch) = self.take_log_batch()
+        {
+            let _ = log.tx.send(batch);
         }
         self.frames = 0;
         self.sum_ms = 0.0;
@@ -187,6 +220,50 @@ fn compose(out: &mut String, fields: &[Field], fps: f32, frametime: f32, s: &Sna
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn log_batches_are_taken_whole() {
+        let mut s = FrameStats::new();
+        assert!(s.take_log_batch().is_none());
+        s.log.extend([(0.1, 5.0), (0.2, 6.0)]);
+        assert_eq!(s.take_log_batch(), Some(vec![(0.1, 5.0), (0.2, 6.0)]));
+        assert!(s.log.is_empty() && s.log.capacity() >= 2);
+        assert!(s.take_log_batch().is_none());
+    }
+
+    #[test]
+    fn generation_only_moves_when_text_changes() {
+        let mut s = FrameStats::new();
+        let t0 = s.window_start;
+        let fields = [Field::Fps];
+        for (i, frames) in [60, 60, 61].into_iter().enumerate() {
+            s.frames = frames;
+            s.sum_ms = 1000.0;
+            let start = s.window_start;
+            s.refresh(
+                start + Duration::from_secs(1),
+                &fields,
+                &Snapshot::default(),
+            );
+            assert_eq!(s.generation(), [1, 1, 2][i], "after {frames} fps");
+        }
+        assert_eq!(s.hud_text(), "61 fps");
+        assert!(s.window_start > t0);
+    }
+
+    #[test]
+    fn log_writer_formats_batches_in_order() {
+        let (tx, rx) = mpsc::channel();
+        tx.send(vec![(0.5, 16.6667), (0.51666, 4.25)]).unwrap();
+        tx.send(vec![(1.0, 8.0)]).unwrap();
+        drop(tx);
+        let mut out = Vec::new();
+        write_log(&mut out, rx);
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "time_s,frametime_ms\n0.5000,16.667\n0.5167,4.250\n1.0000,8.000\n"
+        );
+    }
 
     fn close(a: f32, b: f32) -> bool {
         (a - b).abs() < 1e-3

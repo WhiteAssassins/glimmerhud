@@ -9,5 +9,6 @@ First release.
 - Per-image command buffers recorded once; no per-frame fences or allocations.
 - HDR-aware text brightness (HDR10/PQ and scRGB).
 - Config file (`~/.config/glimmerhud/glimmerhud.conf`), show/hide hotkey via xcb, `glimmerhud` launch command.
-- Frame-time CSV log (`GLIMMERHUD_LOG`).
+- Frame-time CSV log (`GLIMMERHUD_LOG`), written by its own thread.
+- Falls back to the game's own swapchain request (HUD off) if a driver refuses the extra color-attachment usage.
 - Arch (`PKGBUILD`, split `lib32-` package) and Debian packaging.
