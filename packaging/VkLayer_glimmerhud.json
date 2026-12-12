@@ -1,0 +1,17 @@
+{
+    "file_format_version": "1.2.0",
+    "layer": {
+        "name": "VK_LAYER_GLIMMERHUD_overlay",
+        "type": "GLOBAL",
+        "library_path": "/usr/$LIB/glimmerhud/libglimmerhud.so",
+        "api_version": "1.4.0",
+        "implementation_version": "1",
+        "description": "glimmerhud: lightweight, discreet frame-time overlay",
+        "functions": {
+            "vkGetInstanceProcAddr": "glimmerhud_GetInstanceProcAddr",
+            "vkGetDeviceProcAddr": "glimmerhud_GetDeviceProcAddr"
+        },
+        "enable_environment": { "GLIMMERHUD": "1" },
+        "disable_environment": { "DISABLE_GLIMMERHUD": "1" }
+    }
+}

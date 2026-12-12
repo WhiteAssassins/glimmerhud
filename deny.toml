@@ -1,0 +1,17 @@
+# cargo deny check: advisories, licenses, duplicate/banned crates and sources.
+
+[advisories]
+yanked = "deny"
+
+[licenses]
+# Permissive licenses only, compatible with distributing glimmerhud under MIT.
+allow = ["MIT", "Apache-2.0", "ISC", "Zlib"]
+confidence-threshold = 0.9
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

@@ -1,0 +1,60 @@
+# Maintainer: WhiteAssassins
+pkgbase=glimmerhud
+pkgname=('glimmerhud' 'lib32-glimmerhud')
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Lightweight, discreet frame-time overlay for Vulkan/Proton"
+arch=('x86_64')
+url="https://github.com/WhiteAssassins/glimmerhud"
+license=('MIT' 'OFL-1.1')
+# The 32-bit build needs Rust's i686 std: `rustup target add i686-unknown-linux-gnu`
+# with rustup, or the lib32-rust-libs package with Arch's rust.
+makedepends=('cargo' 'glslang' 'lib32-glibc' 'lib32-gcc-libs')
+source=("$pkgbase-$pkgver.tar.gz::$url/archive/v$pkgver.tar.gz")
+sha256sums=('SKIP')
+
+prepare() {
+    cd "$pkgbase-$pkgver"
+    export RUSTUP_TOOLCHAIN=stable
+    cargo fetch --locked
+}
+
+build() {
+    cd "$pkgbase-$pkgver"
+    export RUSTUP_TOOLCHAIN=stable
+    export CARGO_TARGET_DIR=target
+    cargo build --frozen --release
+    cargo build --frozen --release --target i686-unknown-linux-gnu
+}
+
+check() {
+    cd "$pkgbase-$pkgver"
+    export RUSTUP_TOOLCHAIN=stable
+    cargo test --frozen --release
+}
+
+package_glimmerhud() {
+    depends=('bash' 'glibc' 'libgcc')
+    optdepends=('libxcb: show/hide hotkey'
+                'libxkbcommon: show/hide hotkey'
+                'lib32-glimmerhud: overlay for 32-bit games')
+    cd "$pkgbase-$pkgver"
+    install -Dm755 target/release/libglimmerhud.so "$pkgdir/usr/lib/glimmerhud/libglimmerhud.so"
+    install -Dm644 packaging/VkLayer_glimmerhud.json "$pkgdir/usr/share/vulkan/implicit_layer.d/glimmerhud.json"
+    install -Dm755 bin/glimmerhud "$pkgdir/usr/bin/glimmerhud"
+    install -Dm644 glimmerhud.conf.example "$pkgdir/usr/share/doc/$pkgbase/glimmerhud.conf.example"
+    install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgbase/README.md"
+    install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+    install -Dm644 assets/OFL-NotoSansMono.txt "$pkgdir/usr/share/licenses/$pkgname/OFL-NotoSansMono.txt"
+}
+
+package_lib32-glimmerhud() {
+    pkgdesc="Lightweight, discreet frame-time overlay for Vulkan/Proton (32-bit)"
+    depends=('glimmerhud' 'lib32-glibc' 'lib32-gcc-libs')
+    optdepends=('lib32-libxcb: show/hide hotkey'
+                'lib32-libxkbcommon: show/hide hotkey')
+    cd "$pkgbase-$pkgver"
+    install -Dm755 target/i686-unknown-linux-gnu/release/libglimmerhud.so "$pkgdir/usr/lib32/glimmerhud/libglimmerhud.so"
+    install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+    install -Dm644 assets/OFL-NotoSansMono.txt "$pkgdir/usr/share/licenses/$pkgname/OFL-NotoSansMono.txt"
+}

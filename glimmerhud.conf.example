@@ -1,0 +1,21 @@
+# glimmerhud configuration. Copy it to ~/.config/glimmerhud/glimmerhud.conf
+# Read when the game starts. Lines starting with # are ignored.
+
+# Corner: top-left, top-right, bottom-left or bottom-right
+position = top-left
+
+# Text size (1.0 = ~15 px at 1080p; 0.5 to 4.0)
+scale = 1.0
+
+# Text opacity (0.1 to 1.0)
+opacity = 0.88
+
+# Fields to show, in order: fps, frametime, gpu, gpu_temp, vram, cpu, cpu_temp, ram
+# (usage and temperature are grouped: "GPU 97% 68° · VRAM 6.1G · CPU 23% 55° · RAM 12.3G")
+fields = fps, frametime, gpu, gpu_temp, vram, cpu, cpu_temp, ram
+
+# Show/hide hotkey (X11 key names joined with +)
+toggle_key = Shift_R+F12
+
+# Start hidden (show it with the hotkey)
+start_hidden = false

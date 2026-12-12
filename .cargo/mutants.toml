@@ -1,0 +1,13 @@
+# cargo mutants: excluded mutants and why.
+# Everything excluded only runs with a GPU, an X server or the process-wide sampler thread;
+# it is covered by vkcube with Vulkan validation, the benchmark and in-game testing.
+exclude_re = [
+    "proofs::",                                      # Kani proofs, not product code
+    "Atlas::synthetic",                              # fake atlas used only by tests
+    "Hotkey::pressed",                               # live X11 (xcb) query
+    "<impl Drop for Hotkey>::drop",                  # closes the X11 connection
+    "replace (start|run|set_gpu|snapshot|visible) ", # process-wide thread and its statics
+    " in (start|run)$",
+    "config\\.rs.*replace (get|Config::load) ",      # read the user's real config file
+    "replace Overlay::text_area ",                   # needs a live Vulkan overlay; tested via Atlas::text_band
+]

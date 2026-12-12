@@ -6,7 +6,7 @@
         "library_path": "../target/release/libglimmerhud.so",
         "api_version": "1.4.0",
         "implementation_version": "1",
-        "description": "glimmerhud: overlay de frame-time ligero y discreto",
+        "description": "glimmerhud: lightweight, discreet frame-time overlay",
         "functions": {
             "vkGetInstanceProcAddr": "glimmerhud_GetInstanceProcAddr",
             "vkGetDeviceProcAddr": "glimmerhud_GetDeviceProcAddr"

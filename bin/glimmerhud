@@ -1,0 +1,24 @@
+#!/bin/sh
+# glimmerhud: runs a program with the overlay enabled.
+#   glimmerhud vkcube
+#   Steam launch options:  glimmerhud %command%
+
+case "$1" in
+    ""|-h|--help)
+        echo "usage: glimmerhud <command> [arguments...]"
+        echo "Steam launch options:  glimmerhud %command%"
+        echo "Configuration: \${XDG_CONFIG_HOME:-~/.config}/glimmerhud/glimmerhud.conf"
+        [ -n "$1" ] && exit 0 || exit 1
+        ;;
+esac
+
+export GLIMMERHUD=1
+
+# Run from the source tree (not installed): use the freshly built layer.
+here=$(dirname "$(readlink -f "$0")")
+if [ -f "$here/../layer/VkLayer_glimmerhud.json" ]; then
+    layer_dir=$(readlink -f "$here/../layer")
+    export VK_ADD_IMPLICIT_LAYER_PATH="$layer_dir${VK_ADD_IMPLICIT_LAYER_PATH:+:$VK_ADD_IMPLICIT_LAYER_PATH}"
+fi
+
+exec "$@"

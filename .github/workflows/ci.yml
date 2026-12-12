@@ -1,0 +1,66 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: i686-unknown-linux-gnu
+          components: clippy, rustfmt
+      - name: Install build dependencies
+        run: sudo apt-get update && sudo apt-get install -y glslang-tools gcc-multilib
+      - run: cargo fmt --check
+      - run: cargo clippy --release --all-targets -- -D warnings
+      - run: cargo test --release
+      - run: cargo test --release --target i686-unknown-linux-gnu
+      - run: RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
+
+  miri:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri, rust-src
+      - run: sudo apt-get update && sudo apt-get install -y glslang-tools
+      - run: cargo miri test
+        env:
+          MIRIFLAGS: -Zmiri-disable-isolation
+
+  loom:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: sudo apt-get update && sudo apt-get install -y glslang-tools
+      - run: cargo test --release loom_tests
+        env:
+          RUSTFLAGS: --cfg loom
+
+  deny:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+
+  deb:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: sudo apt-get update && sudo apt-get install -y glslang-tools
+      - run: packaging/debian/build-deb.sh
+      - run: dpkg-deb --info glimmerhud_*_amd64.deb && dpkg-deb --contents glimmerhud_*_amd64.deb
+      - uses: actions/upload-artifact@v4
+        with:
+          name: glimmerhud-deb
+          path: glimmerhud_*_amd64.deb
