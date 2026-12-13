@@ -25,7 +25,7 @@ jobs:
       version: ${{ steps.v.outputs.version }}
       has_key: ${{ steps.key.outputs.has_key }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - id: key
         name: Is the signing key set?
         env:
@@ -51,7 +51,7 @@ jobs:
     needs: version
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: i686-unknown-linux-gnu
@@ -60,7 +60,7 @@ jobs:
       - run: packaging/debian/build-deb.sh amd64
       - run: packaging/debian/build-deb.sh i386
       - run: for d in glimmerhud_*.deb; do dpkg-deb --info "$d"; dpkg-deb --contents "$d"; done
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: deb
           path: glimmerhud_*.deb
@@ -76,7 +76,7 @@ jobs:
           # pacman 7's download sandbox (landlock) can fail inside Docker.
           sed -i '/^\[options\]/a DisableSandbox' /etc/pacman.conf
           pacman -Syu --noconfirm --needed rust lib32-rust-libs glslang lib32-glibc lib32-gcc-libs
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Build with the PKGBUILD
         env:
           VERSION: ${{ needs.version.outputs.version }}
@@ -92,7 +92,7 @@ jobs:
           chown -R builder /build
           su builder -c "cd /build && makepkg --noconfirm"
           mkdir -p out && cp /build/*.pkg.tar.zst out/
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: arch
           path: out/*.pkg.tar.zst
@@ -106,7 +106,7 @@ jobs:
     env:
       GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Import the signing key
         if: env.GPG_PRIVATE_KEY != ''
         run: |
@@ -120,14 +120,15 @@ jobs:
           flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
           sign=""
           [ -n "${KEY:-}" ] && sign="--gpg-sign=$KEY --gpg-homedir=$GNUPGHOME"
-          flatpak-builder --user --install-deps-from=flathub --force-clean $sign \
+          # Containers have no FUSE for rofiles-fuse (flathub's own action disables it too).
+          flatpak-builder --user --install-deps-from=flathub --force-clean --disable-rofiles-fuse $sign \
             --repo=flatpak-repo build-dir packaging/flatpak/org.freedesktop.Platform.VulkanLayer.glimmerhud.yml
           flatpak build-update-repo $sign --generate-static-deltas flatpak-repo
           flatpak build-bundle --runtime flatpak-repo \
             "glimmerhud-${{ needs.version.outputs.version }}-x86_64.flatpak" \
             org.freedesktop.Platform.VulkanLayer.glimmerhud 26.08
           tar -cf flatpak-repo.tar flatpak-repo
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: flatpak
           path: |
@@ -143,8 +144,8 @@ jobs:
       TAG: ${{ github.ref_name }}
       VERSION: ${{ needs.version.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           path: dist
           pattern: "{deb,arch,flatpak}"
@@ -179,8 +180,8 @@ jobs:
       GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
       VERSION: ${{ needs.version.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           path: dist
           pattern: "{deb,arch,flatpak}"
@@ -206,8 +207,8 @@ jobs:
           sed -i 's/^ *//' site/glimmerhud.flatpakrepo
           sed -e "s/@FINGERPRINT@/$key/g" -e "s/@VERSION@/$VERSION/g" packaging/repo/index.html > site/index.html
           touch site/.nojekyll
-      - uses: actions/upload-pages-artifact@v3
+      - uses: actions/upload-pages-artifact@v5
         with:
           path: site
       - id: deploy
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5
