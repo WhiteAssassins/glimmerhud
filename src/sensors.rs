@@ -52,8 +52,8 @@ pub fn visible() -> bool {
     VISIBLE.load(Ordering::Relaxed)
 }
 
-/// Selects the AMD GPU to report. The latest AMD device created wins, so a probe
-/// device created first (e.g. on another GPU) doesn't pin the wrong card.
+/// Selects the GPU to report: the one whose device presents (see `lib.rs`), or
+/// `(None, 0)` for a non-AMD GPU, which hides the GPU fields.
 pub fn set_gpu(pci_path: Option<PathBuf>, pci_device: u32) {
     GPU_TARGET.set((pci_path, pci_device));
 }
@@ -76,9 +76,9 @@ fn run() {
         gpu: None,
         cpu_temp: find_hwmon_in(
             Path::new("/sys/class/hwmon"),
-            &["k10temp", "coretemp", "zenpower"],
+            &["k10temp", "zenpower", "coretemp"],
         )
-        .and_then(|h| SysFile::open(&h.join("temp1_input"))),
+        .and_then(|h| SysFile::open(&cpu_temp_input(&h))),
         cpu: CpuSampler::open(Path::new("/proc/stat")),
         meminfo: SysFile::open(Path::new("/proc/meminfo")),
     };
@@ -213,12 +213,34 @@ fn find_amd_gpu_by_id_in(drm: &Path, pci_device: u32) -> Option<PathBuf> {
         })
 }
 
+/// The first hwmon whose name is in `names`, honoring the order of `names`.
 fn find_hwmon_in(root: &Path, names: &[&str]) -> Option<PathBuf> {
-    fs::read_dir(root)
+    let found: Vec<(PathBuf, String)> = fs::read_dir(root)
         .ok()?
         .flatten()
         .map(|e| e.path())
-        .find(|p| read_trim(&p.join("name")).is_some_and(|n| names.contains(&n.as_str())))
+        .filter_map(|p| read_trim(&p.join("name")).map(|n| (p, n)))
+        .collect();
+    names.iter().find_map(|want| {
+        found
+            .iter()
+            .find(|(_, n)| n == want)
+            .map(|(p, _)| p.clone())
+    })
+}
+
+/// The CPU temperature input of a hwmon, by label: `Tdie` (real die temperature on
+/// Zen/Zen+ parts whose `Tctl` carries a 20-27 °C offset), then `Tctl`, then Intel's
+/// package sensor, else `temp1`.
+fn cpu_temp_input(hw: &Path) -> PathBuf {
+    let labels: Vec<(u32, String)> = (1..=16)
+        .filter_map(|i| read_trim(&hw.join(format!("temp{i}_label"))).map(|l| (i, l)))
+        .collect();
+    let i = ["Tdie", "Tctl", "Package id 0"]
+        .iter()
+        .find_map(|want| labels.iter().find(|(_, l)| l == want).map(|(i, _)| *i))
+        .unwrap_or(1);
+    hw.join(format!("temp{i}_input"))
 }
 
 fn read_trim(p: &Path) -> Option<String> {
@@ -348,6 +370,35 @@ mod tests {
         );
         assert_eq!(find_hwmon_in(root, &["zenpower"]), None);
         assert_eq!(find_hwmon_in(&root.join("nope"), &["k10temp"]), None);
+    }
+
+    #[test]
+    fn hwmon_priority_and_cpu_temp_label() {
+        let f = FakeFs::new("cputemp");
+        f.write("hwmon0/name", "coretemp\n");
+        f.write("hwmon1/name", "k10temp\n");
+        let root = f.0.as_path();
+        assert_eq!(
+            find_hwmon_in(root, &["k10temp", "coretemp"]),
+            Some(root.join("hwmon1")),
+            "the order of names wins over directory order"
+        );
+
+        let zen1 = root.join("hwmon1");
+        f.write("hwmon1/temp1_label", "Tctl\n");
+        assert_eq!(cpu_temp_input(&zen1), zen1.join("temp1_input"));
+        f.write("hwmon1/temp2_label", "Tdie\n");
+        f.write("hwmon1/temp3_label", "Tccd1\n");
+        assert_eq!(cpu_temp_input(&zen1), zen1.join("temp2_input"));
+
+        let intel = root.join("hwmon0");
+        f.write("hwmon0/temp1_label", "Core 0\n");
+        f.write("hwmon0/temp5_label", "Package id 0\n");
+        assert_eq!(cpu_temp_input(&intel), intel.join("temp5_input"));
+        assert_eq!(
+            cpu_temp_input(&root.join("none")),
+            root.join("none/temp1_input")
+        );
     }
 
     fn fake_gpu(f: &FakeFs, dir: &str) {

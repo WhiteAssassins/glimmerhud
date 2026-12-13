@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>glimmerhud package repositories</title>
+<style>
+  body { font: 16px/1.5 system-ui, sans-serif; max-width: 52rem; margin: 2rem auto; padding: 0 1rem; color: #1f2328; }
+  pre { background: #f6f8fa; padding: .8rem 1rem; overflow-x: auto; border-radius: 6px; }
+  code { font-family: ui-monospace, monospace; font-size: .9em; }
+  @media (prefers-color-scheme: dark) { body { background: #0d1117; color: #e6edf3; } pre { background: #161b22; } }
+</style>
+</head>
+<body>
+<h1>glimmerhud package repositories</h1>
+<p>Lightweight, discreet frame-time overlay for Vulkan on Linux.
+Source and documentation: <a href="https://github.com/WhiteAssassins/glimmerhud">github.com/WhiteAssassins/glimmerhud</a>.</p>
+<p>Packages are signed with key <code>@FINGERPRINT@</code>
+(<a href="glimmerhud.asc">glimmerhud.asc</a>). Current version: <strong>@VERSION@</strong>.</p>
+
+<h2>Arch Linux / CachyOS (pacman, yay)</h2>
+<pre><code>curl -fsSL https://whiteassassins.github.io/glimmerhud/glimmerhud.asc | sudo pacman-key --add -
+sudo pacman-key --lsign-key @FINGERPRINT@
+printf '\n[glimmerhud]\nServer = https://whiteassassins.github.io/glimmerhud/arch/$arch\n' | sudo tee -a /etc/pacman.conf
+sudo pacman -Syu glimmerhud lib32-glimmerhud</code></pre>
+<p>Updates come with <code>pacman -Syu</code> or <code>yay</code>.</p>
+
+<h2>Debian / Ubuntu (apt)</h2>
+<pre><code>sudo curl -fsSLo /usr/share/keyrings/glimmerhud.gpg https://whiteassassins.github.io/glimmerhud/glimmerhud.gpg
+echo "deb [signed-by=/usr/share/keyrings/glimmerhud.gpg] https://whiteassassins.github.io/glimmerhud/debian stable main" | sudo tee /etc/apt/sources.list.d/glimmerhud.list
+sudo apt update && sudo apt install glimmerhud</code></pre>
+<p>For 32-bit games: <code>sudo dpkg --add-architecture i386 &amp;&amp; sudo apt update &amp;&amp; sudo apt install glimmerhud:i386</code>.
+Updates come with <code>apt upgrade</code>.</p>
+
+<h2>Flatpak (e.g. Steam from Flathub)</h2>
+<pre><code>flatpak remote-add --user --if-not-exists glimmerhud https://whiteassassins.github.io/glimmerhud/glimmerhud.flatpakrepo
+flatpak install --user glimmerhud org.freedesktop.Platform.VulkanLayer.glimmerhud//26.08</code></pre>
+<p>Then set the game's Steam launch options to <code>GLIMMERHUD=1 %command%</code>. Updates come with <code>flatpak update</code>.</p>
+</body>
+</html>

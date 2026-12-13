@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="addon">
+  <id>org.freedesktop.Platform.VulkanLayer.glimmerhud</id>
+  <extends>org.freedesktop.Platform</extends>
+  <name>glimmerhud</name>
+  <summary>Lightweight, discreet frame-time overlay for Vulkan games</summary>
+  <url type="homepage">https://github.com/WhiteAssassins/glimmerhud</url>
+  <url type="bugtracker">https://github.com/WhiteAssassins/glimmerhud/issues</url>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT AND OFL-1.1</project_license>
+  <developer id="io.github.whiteassassins">
+    <name>WhiteAssassins</name>
+  </developer>
+  <releases>
+    <release version="0.1.0" date="2026-12-12"/>
+  </releases>
+</component>

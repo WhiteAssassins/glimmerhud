@@ -1,0 +1,45 @@
+# Flatpak extension: makes the glimmerhud Vulkan layer available to Flatpak apps such as
+# Steam (com.valvesoftware.Steam). Builds the 64-bit layer and, for 32-bit games, the
+# i686 one into the same extension; the layer manifest finds the right one through `$LIB`.
+#   flatpak-builder --user --install --force-clean build-dir \
+#     packaging/flatpak/org.freedesktop.Platform.VulkanLayer.glimmerhud.yml
+id: org.freedesktop.Platform.VulkanLayer.glimmerhud
+branch: '26.08'
+runtime: org.freedesktop.Platform
+runtime-version: '26.08'
+sdk: org.freedesktop.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+  - org.freedesktop.Sdk.Compat.i386
+  - org.freedesktop.Sdk.Extension.toolchain-i386
+build-extension: true
+appstream-compose: false
+build-options:
+  prefix: /usr/lib/extensions/vulkan/glimmerhud
+  append-path: /usr/lib/sdk/rust-stable/bin:/usr/lib/sdk/toolchain-i386/bin
+  env:
+    CARGO_HOME: /run/build/glimmerhud/cargo
+    CARGO_TARGET_I686_UNKNOWN_LINUX_GNU_LINKER: i686-unknown-linux-gnu-gcc
+  # Cargo downloads the crates listed in Cargo.lock (pinned by checksum).
+  build-args:
+    - --share=network
+modules:
+  - name: glimmerhud
+    buildsystem: simple
+    build-commands:
+      - cargo build --release --locked --target x86_64-unknown-linux-gnu
+      - cargo build --release --locked --target i686-unknown-linux-gnu
+      - install -Dm755 target/x86_64-unknown-linux-gnu/release/libglimmerhud.so ${FLATPAK_DEST}/lib/x86_64-linux-gnu/libglimmerhud.so
+      - install -Dm755 target/i686-unknown-linux-gnu/release/libglimmerhud.so ${FLATPAK_DEST}/lib/i386-linux-gnu/libglimmerhud.so
+      - mkdir -p ${FLATPAK_DEST}/share/vulkan/implicit_layer.d
+      - sed 's|/usr/$LIB/glimmerhud/|/usr/lib/extensions/vulkan/glimmerhud/$LIB/|' packaging/VkLayer_glimmerhud.json > ${FLATPAK_DEST}/share/vulkan/implicit_layer.d/glimmerhud.json
+      - install -Dm755 bin/glimmerhud ${FLATPAK_DEST}/bin/glimmerhud
+      - install -Dm644 LICENSE ${FLATPAK_DEST}/share/licenses/glimmerhud/LICENSE
+      - install -Dm644 assets/OFL-NotoSansMono.txt ${FLATPAK_DEST}/share/licenses/glimmerhud/OFL-NotoSansMono.txt
+      - install -Dm644 -t ${FLATPAK_DEST}/share/metainfo packaging/flatpak/${FLATPAK_ID}.metainfo.xml
+    sources:
+      - type: dir
+        path: ../..
+        skip:
+          - target
+          - .git

@@ -57,10 +57,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: sudo apt-get update && sudo apt-get install -y glslang-tools
-      - run: packaging/debian/build-deb.sh
-      - run: dpkg-deb --info glimmerhud_*_amd64.deb && dpkg-deb --contents glimmerhud_*_amd64.deb
+        with:
+          targets: i686-unknown-linux-gnu
+      - run: sudo apt-get update && sudo apt-get install -y glslang-tools gcc-multilib
+      - run: packaging/debian/build-deb.sh amd64
+      - run: packaging/debian/build-deb.sh i386
+      - run: for d in glimmerhud_*.deb; do dpkg-deb --info "$d"; dpkg-deb --contents "$d"; done
       - uses: actions/upload-artifact@v4
         with:
           name: glimmerhud-deb
-          path: glimmerhud_*_amd64.deb
+          path: glimmerhud_*.deb

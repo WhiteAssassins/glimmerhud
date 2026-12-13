@@ -3,6 +3,8 @@
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{BufWriter, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, mpsc};
 use std::time::{Duration, Instant};
 
@@ -15,31 +17,96 @@ const REFRESH_EVERY: Duration = Duration::from_millis(500);
 /// Present threads only queue samples in memory; a writer thread formats and writes
 /// them, so a slow disk never stalls a frame.
 struct Log {
-    tx: mpsc::Sender<Vec<(f64, f32)>>,
+    tx: mpsc::Sender<Msg>,
     started: Instant,
 }
 
+enum Msg {
+    Batch(Vec<(f64, f32)>),
+    /// Answered once every earlier batch is written.
+    Flush(mpsc::Sender<()>),
+}
+
+/// Set once the log exists, so `flush_log` never creates it.
+static LOG_STARTED: AtomicBool = AtomicBool::new(false);
+
 static LOG: LazyLock<Option<Log>> = LazyLock::new(|| {
-    let path = std::env::var_os("GLIMMERHUD_LOG")?;
-    let out = BufWriter::new(File::create(path).ok()?);
+    let raw = std::env::var_os("GLIMMERHUD_LOG").filter(|v| !v.is_empty())?;
+    let path = log_path(
+        Path::new(&raw),
+        std::env::var_os("HOME").as_deref().map(Path::new),
+        std::process::id(),
+    );
+    let file = match File::create(&path) {
+        Ok(f) => f,
+        Err(e) => {
+            warn!("glimmerhud: can't create log {}: {e}", path.display());
+            return None;
+        }
+    };
     let (tx, rx) = mpsc::channel();
     std::thread::Builder::new()
         .name("glimmerhud-log".into())
-        .spawn(move || write_log(out, rx))
+        .spawn(move || write_log(BufWriter::new(file), rx))
         .ok()?;
+    LOG_STARTED.store(true, Ordering::Relaxed);
     Some(Log {
         tx,
         started: Instant::now(),
     })
 });
 
-fn write_log(mut out: impl Write, batches: mpsc::Receiver<Vec<(f64, f32)>>) {
+/// The log file for this process: `~/` expanded, and the pid added before the
+/// extension (`frames.csv` -> `frames-1234.csv`), because the variable is inherited by
+/// every process of the game (launcher, helpers, restarts) and each would truncate
+/// the others' file.
+fn log_path(raw: &Path, home: Option<&Path>, pid: u32) -> PathBuf {
+    let path = match (raw.strip_prefix("~"), home) {
+        (Ok(rest), Some(home)) => home.join(rest),
+        _ => raw.to_path_buf(),
+    };
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_os_string())
+        .unwrap_or_default();
+    let mut name = stem;
+    name.push(format!("-{pid}"));
+    if let Some(ext) = path.extension() {
+        name.push(".");
+        name.push(ext);
+    }
+    path.with_file_name(name)
+}
+
+fn write_log(mut out: impl Write, msgs: mpsc::Receiver<Msg>) {
     let _ = writeln!(out, "time_s,frametime_ms");
-    for batch in batches {
-        for (t, ms) in batch {
-            let _ = writeln!(out, "{t:.4},{ms:.3}");
+    for msg in msgs {
+        match msg {
+            Msg::Batch(batch) => {
+                for (t, ms) in batch {
+                    let _ = writeln!(out, "{t:.4},{ms:.3}");
+                }
+            }
+            Msg::Flush(done) => {
+                let _ = out.flush();
+                let _ = done.send(());
+            }
         }
         let _ = out.flush();
+    }
+}
+
+/// Waits (briefly) until every queued sample is on disk. Called when a device is
+/// destroyed, since the process may exit right after and kill the writer thread.
+pub fn flush_log() {
+    if !LOG_STARTED.load(Ordering::Relaxed) {
+        return;
+    }
+    if let Some(log) = LOG.as_ref() {
+        let (tx, rx) = mpsc::channel();
+        if log.tx.send(Msg::Flush(tx)).is_ok() {
+            let _ = rx.recv_timeout(Duration::from_millis(250));
+        }
     }
 }
 
@@ -93,7 +160,11 @@ impl FrameStats {
 
     /// Counts a present; returns the frame time (ms) since the previous one.
     fn record(&mut self, now: Instant) -> Option<f32> {
-        let prev = self.last_present.replace(now)?;
+        let Some(prev) = self.last_present.replace(now) else {
+            // The first window starts here, not when the swapchain was created.
+            self.window_start = now;
+            return None;
+        };
         let ms = (now - prev).as_secs_f32() * 1000.0;
         self.frames += 1;
         self.sum_ms += ms;
@@ -123,6 +194,11 @@ impl FrameStats {
         self.generation
     }
 
+    #[cfg(test)]
+    pub fn set_text_for_test(&mut self, text: &str) {
+        self.hud = text.into();
+    }
+
     fn refresh(&mut self, now: Instant, fields: &[Field], snapshot: &Snapshot) {
         if self.frames > 0 {
             let elapsed = (now - self.window_start).as_secs_f32();
@@ -134,18 +210,29 @@ impl FrameStats {
                 self.generation += 1;
             }
             if self.verbose {
-                eprintln!("glimmerhud: {} · max {:.2} ms", self.hud, self.max_ms);
+                warn!("glimmerhud: {} · max {:.2} ms", self.hud, self.max_ms);
             }
         }
         if let Some(log) = LOG.as_ref()
             && let Some(batch) = self.take_log_batch()
         {
-            let _ = log.tx.send(batch);
+            let _ = log.tx.send(Msg::Batch(batch));
         }
         self.frames = 0;
         self.sum_ms = 0.0;
         self.max_ms = 0.0;
         self.window_start = now;
+    }
+}
+
+impl Drop for FrameStats {
+    /// Hands over the samples of the last (partial) window.
+    fn drop(&mut self) {
+        if let Some(batch) = self.take_log_batch()
+            && let Some(log) = LOG.as_ref()
+        {
+            let _ = log.tx.send(Msg::Batch(batch));
+        }
     }
 }
 
@@ -252,13 +339,40 @@ mod tests {
     }
 
     #[test]
+    fn log_path_is_per_process() {
+        let home = Some(Path::new("/home/u"));
+        let p = |raw: &str| log_path(Path::new(raw), home, 42);
+        assert_eq!(p("/tmp/frames.csv"), Path::new("/tmp/frames-42.csv"));
+        assert_eq!(p("/tmp/frames"), Path::new("/tmp/frames-42"));
+        assert_eq!(p("~/logs/f.csv"), Path::new("/home/u/logs/f-42.csv"));
+        assert_eq!(p("f.tar.csv"), Path::new("f.tar-42.csv"));
+        assert_eq!(
+            log_path(Path::new("~/f.csv"), None, 1),
+            Path::new("~/f-1.csv")
+        );
+    }
+
+    #[test]
+    fn first_window_starts_at_first_present() {
+        let mut s = FrameStats::new();
+        let later = s.window_start + Duration::from_secs(5);
+        assert_eq!(s.record(later), None);
+        assert_eq!(s.window_start, later);
+        assert!(!s.due(later + Duration::from_millis(100)));
+    }
+
+    #[test]
     fn log_writer_formats_batches_in_order() {
         let (tx, rx) = mpsc::channel();
-        tx.send(vec![(0.5, 16.6667), (0.51666, 4.25)]).unwrap();
-        tx.send(vec![(1.0, 8.0)]).unwrap();
+        tx.send(Msg::Batch(vec![(0.5, 16.6667), (0.51666, 4.25)]))
+            .unwrap();
+        let (done_tx, done_rx) = mpsc::channel();
+        tx.send(Msg::Flush(done_tx)).unwrap();
+        tx.send(Msg::Batch(vec![(1.0, 8.0)])).unwrap();
         drop(tx);
         let mut out = Vec::new();
         write_log(&mut out, rx);
+        assert!(done_rx.try_recv().is_ok(), "flush is answered");
         assert_eq!(
             String::from_utf8(out).unwrap(),
             "time_s,frametime_ms\n0.5000,16.667\n0.5167,4.250\n1.0000,8.000\n"

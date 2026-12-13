@@ -14,18 +14,36 @@ Inspired by MangoHud, but with a different idea: a single thin line in a corner,
 - [x] AMD GPU sensors (usage, temperature, VRAM), CPU (usage, temperature) and RAM; config file,
   show/hide hotkey (`Shift_R+F12`) and a `glimmerhud` launch command.
 - [x] Packages: `PKGBUILD` for Arch/CachyOS (`glimmerhud` + `lib32-glimmerhud` for 32-bit games)
-  and a `.deb` build script for Debian/Ubuntu (64-bit).
-- [ ] Publishing: AUR (`yay`) and an apt repository; 32-bit `.deb`.
+  and `.deb` packages for Debian/Ubuntu (amd64 and i386); a Flatpak extension.
+- [x] Signed pacman, apt (amd64 + i386) and Flatpak repositories, built on every release.
+- [ ] AUR package.
 
 ## Installation
 
-**Arch / CachyOS:** `packaging/arch/PKGBUILD` (the future AUR package). It builds two packages:
-`glimmerhud` (layer in `/usr/lib/glimmerhud/`, manifest in `/usr/share/vulkan/implicit_layer.d/` and the
-`glimmerhud` command) and `lib32-glimmerhud` (32-bit layer in `/usr/lib32/glimmerhud/`). Building the 32-bit
-layer needs `rustup target add i686-unknown-linux-gnu` (or `lib32-rust-libs`).
+Signed package repositories for pacman, apt and Flatpak are published at
+**https://whiteassassins.github.io/glimmerhud/**, with copy-paste setup instructions.
+Once added, glimmerhud updates with the rest of the system (`pacman -Syu` / `yay`, `apt upgrade`,
+`flatpak update`).
 
-**Debian / Ubuntu:** `packaging/debian/build-deb.sh` builds `glimmerhud_<version>_amd64.deb`
+**Arch / CachyOS:** add the `[glimmerhud]` repository from the page above and install
+`glimmerhud` (and `lib32-glimmerhud` for 32-bit games). Or build it from source:
+
+```sh
+git clone https://github.com/WhiteAssassins/glimmerhud
+cd glimmerhud/packaging/arch && makepkg -si
+```
+
+**Debian / Ubuntu:** add the apt repository from the page above and install `glimmerhud`
+(and `glimmerhud:i386` for 32-bit games), or download the `.deb` files from the
+[latest release](https://github.com/WhiteAssassins/glimmerhud/releases/latest).
+`packaging/debian/build-deb.sh [amd64|i386]` builds them from source
 (requires `cargo`, `glslang-tools` and `dpkg-deb`).
+
+**Flatpak (e.g. Steam from Flathub):** install the `org.freedesktop.Platform.VulkanLayer.glimmerhud`
+extension from the Flatpak repository on the page above, then use `GLIMMERHUD=1 %command%` as the
+game's launch options. Flatpak Steam can't see `~/.config`: put the config file in
+`~/.var/app/com.valvesoftware.Steam/config/glimmerhud/glimmerhud.conf`, and point `GLIMMERHUD_LOG`
+at a folder the sandbox can write (e.g. `~/.var/app/com.valvesoftware.Steam/frames.csv`).
 
 ## Usage
 
@@ -39,15 +57,22 @@ In Steam, set the game's launch options to `glimmerhud %command%`.
 
 It can also be enabled with `GLIMMERHUD=1` and forced off with `DISABLE_GLIMMERHUD=1`.
 
+The HUD stays off in processes that aren't the game but create Vulkan devices: game launchers
+(EA, Epic, Ubisoft, GOG, Battle.net), Steam's web helper and compositors such as gamescope, so
+`glimmerhud gamescope -- %command%` draws it once, in the game.
+
 The show/hide hotkey uses X11, so it works in Proton/Wine games (XWayland) while their window has focus;
 native Wayland programs don't receive it.
 
 ## Configuration
 
-`~/.config/glimmerhud/glimmerhud.conf` (or the path in `GLIMMERHUD_CONFIG`). See `glimmerhud.conf.example`
+`$XDG_CONFIG_HOME/glimmerhud/glimmerhud.conf`, then `~/.config/glimmerhud/glimmerhud.conf` (or only
+the path in `GLIMMERHUD_CONFIG`). See `glimmerhud.conf.example`
 for every option: corner, size, opacity, shown fields, hotkey and whether it starts hidden.
 
-Other variables: `GLIMMERHUD_LOG=/path.csv` writes the frame time of every frame;
+Other variables: `GLIMMERHUD_LOG=/path/frames.csv` writes the frame time of every frame, one file per
+process with its pid added (`/path/frames-12345.csv`; `~/` is expanded, use an absolute path since
+Proton games run from their own folder);
 `GLIMMERHUD_VERBOSE=1` prints the HUD line to the terminal.
 
 ## Running from source

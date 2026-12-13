@@ -3,6 +3,15 @@
 //! It sits between the game (or DXVK / VKD3D-Proton) and the driver, measures the
 //! time between presents and draws `FPS · ms · …` into the image just before it is shown.
 
+/// Writes a line to stderr, ignoring errors: `eprintln!` panics on a closed or broken
+/// stderr, and with `panic = "abort"` that would kill the game.
+macro_rules! warn {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($arg)*);
+    }};
+}
+
 mod config;
 mod handoff;
 mod hotkey;
@@ -15,6 +24,7 @@ mod sync;
 use ash::vk;
 use ash::vk::Handle;
 use std::ffi::{CStr, c_char, c_void};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex, RwLock};
 
 use registry::Registry;
@@ -105,11 +115,15 @@ struct Swapchain {
 struct DeviceState {
     queue_families: Vec<(u64, u32)>,
     swapchains: Vec<Swapchain>,
+    cache: overlay::Cache,
 }
 
 /// Immutable per-device data plus the mutable part behind its own lock, so a slow
 /// device never blocks lookups or other devices.
 struct Device {
+    key: usize,
+    /// sysfs path and PCI id of this device's GPU for the sensors; `(None, 0)` if not AMD.
+    gpu: (Option<std::path::PathBuf>, u32),
     next_gdpa: vk::PFN_vkGetDeviceProcAddr,
     device: ash::Device,
     set_loader_data: Option<SetDeviceLoaderData>,
@@ -124,6 +138,61 @@ static INSTANCES: RwLock<Vec<InstanceData>> = RwLock::new(Vec::new());
 /// Physical device handle -> key of the instance it belongs to.
 static PHYSICAL_DEVICES: Mutex<Vec<(u64, usize)>> = Mutex::new(Vec::new());
 static DEVICES: LazyLock<Registry<Device>> = LazyLock::new(Registry::new);
+/// Key of the device whose GPU the sensors report: the last one that presented.
+static SENSOR_DEVICE: AtomicUsize = AtomicUsize::new(0);
+
+/// Processes that create Vulkan devices but aren't the game: launchers, web helpers,
+/// compositors (`glimmerhud gamescope -- %command%` would draw the HUD twice).
+const BLACKLIST: &[&str] = &[
+    "battle.net.exe",
+    "bethesdanetlauncher.exe",
+    "bethesdanetupdater.exe",
+    "eadesktop.exe",
+    "epicgameslauncher.exe",
+    "explorer.exe",
+    "galaxyclient.exe",
+    "gamescope",
+    "igoproxy.exe",
+    "igoproxy64.exe",
+    "monado-service",
+    "origin.exe",
+    "originthinsetup.exe",
+    "qtwebengineprocess",
+    "qtwebengineprocess.exe",
+    "rundll32.exe",
+    "steam",
+    "steam.exe",
+    "steamwebhelper",
+    "steamwebhelper.exe",
+    "upc.exe",
+    "uplaywebcore.exe",
+    "vrcompositor",
+];
+
+/// The HUD stays off in blacklisted processes (all hooks just forward).
+static DISABLED: LazyLock<bool> = LazyLock::new(|| {
+    std::fs::read("/proc/self/cmdline")
+        .ok()
+        .and_then(|c| process_name(&c))
+        .is_some_and(|n| BLACKLIST.contains(&n.as_str()))
+});
+
+/// Lower-case executable name from `/proc/self/cmdline`; for Wine the Windows program
+/// it runs (`wine64-preloader C:\Game\Launcher.exe` -> `launcher.exe`).
+fn process_name(cmdline: &[u8]) -> Option<String> {
+    let base = |arg: &[u8]| {
+        let s = String::from_utf8_lossy(arg);
+        s.rsplit(['/', '\\']).next().unwrap_or("").to_lowercase()
+    };
+    let mut args = cmdline.split(|&b| b == 0).filter(|a| !a.is_empty());
+    let first = base(args.next()?);
+    let wine = ["wine", "wine64", "wine-preloader", "wine64-preloader"];
+    if wine.contains(&first.as_str()) {
+        args.next().map(base)
+    } else {
+        Some(first)
+    }
+}
 
 fn find_device(k: usize) -> Option<Arc<Device>> {
     DEVICES.get(k)
@@ -147,30 +216,48 @@ fn record_physical_devices(instance_key: usize, pds: &[vk::PhysicalDevice]) {
     }
 }
 
+/// What `present_overlay` drew, for the real present.
+struct Drawn {
+    semaphore: vk::Semaphore,
+    swapchain: u64,
+    /// The image band the HUD touched (added to the app's damage rectangles).
+    area: vk::Rect2D,
+}
+
 impl Device {
     /// Counts the frame and draws the HUD for a single-swapchain present.
-    /// Returns the semaphore to present with and the swapchain it was drawn on.
     unsafe fn present_overlay(
         &self,
         st: &mut DeviceState,
         queue: vk::Queue,
         info: &vk::PresentInfoKHR<'_>,
-    ) -> Option<(vk::Semaphore, u64)> {
+    ) -> Option<Drawn> {
+        if *DISABLED {
+            return None;
+        }
+        // The sensors follow the GPU that presents, not the last device created
+        // (engines often create a device on every adapter, or on the iGPU last).
+        if SENSOR_DEVICE.load(Ordering::Relaxed) != self.key {
+            SENSOR_DEVICE.store(self.key, Ordering::Relaxed);
+            sensors::set_gpu(self.gpu.0.clone(), self.gpu.1);
+        }
+        sensors::start();
+        let DeviceState {
+            queue_families,
+            swapchains: chains,
+            cache,
+        } = st;
         let swapchains =
             unsafe { std::slice::from_raw_parts(info.p_swapchains, info.swapchain_count as usize) };
         for s in swapchains {
-            if let Some(sc) = st.swapchains.iter_mut().find(|sc| sc.handle == s.as_raw()) {
+            if let Some(sc) = chains.iter_mut().find(|sc| sc.handle == s.as_raw()) {
                 sc.stats.on_present();
             }
         }
         if swapchains.len() != 1 || !sensors::visible() {
             return None;
         }
-        let family = st
-            .queue_families
-            .iter()
-            .find(|(q, _)| *q == queue.as_raw())?
-            .1;
+        let family = queue_families.iter().find(|(q, _)| *q == queue.as_raw())?.1;
         if !self
             .graphics_families
             .get(family as usize)
@@ -180,8 +267,7 @@ impl Device {
             return None;
         }
         let image_index = unsafe { *info.p_image_indices };
-        let sc = st
-            .swapchains
+        let sc = chains
             .iter_mut()
             .find(|sc| sc.handle == swapchains[0].as_raw())?;
         if sc.failed {
@@ -194,6 +280,7 @@ impl Device {
                 swapchain_images(&self.device, sfn, swapchains[0]).and_then(|images| {
                     Overlay::new(
                         &self.device,
+                        cache,
                         set_loader_data,
                         &self.mem_props,
                         family,
@@ -208,9 +295,7 @@ impl Device {
             match created {
                 Ok(o) => sc.overlay = Some(o),
                 Err(e) => {
-                    eprintln!(
-                        "glimmerhud: no se pudo crear el overlay ({e:?}); se desactiva en esta ventana"
-                    );
+                    warn!("glimmerhud: can't create the overlay ({e:?}); HUD off for this window");
                     sc.failed = true;
                     return None;
                 }
@@ -240,9 +325,15 @@ impl Device {
                 sc.stats.generation(),
             )
         } {
-            Ok(sem) => Some((sem, sc.handle)),
+            Ok(semaphore) => Some(Drawn {
+                semaphore,
+                swapchain: sc.handle,
+                area: overlay.text_area(),
+            }),
             Err(e) => {
-                eprintln!("glimmerhud: fallo al dibujar ({e:?})");
+                // Once, not every frame: the HUD stays off on this swapchain.
+                warn!("glimmerhud: drawing failed ({e:?}); HUD off for this window");
+                sc.failed = true;
                 None
             }
         }
@@ -430,10 +521,28 @@ unsafe extern "system" fn create_device(
         let next_gdpa = (*(*link).layer_info).next_gdpa;
         (*link).layer_info = (*(*link).layer_info).next;
 
-        let Some(next_create) = cast::<vk::PFN_vkCreateDevice>(next_gipa(
-            vk::Instance::null(),
-            c"vkCreateDevice".as_ptr(),
-        )) else {
+        let instance_key = PHYSICAL_DEVICES
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(h, _)| *h == physical_device.as_raw())
+            .map(|p| p.1);
+        let instance_handle = instance_key
+            .and_then(|k| {
+                INSTANCES
+                    .read()
+                    .unwrap()
+                    .iter()
+                    .find(|i| i.key == k)
+                    .map(|i| i.instance.handle())
+            })
+            .unwrap_or(vk::Instance::null());
+        // Ask with the real instance first: a layer below may not answer a null one.
+        let lookup = |instance| {
+            cast::<vk::PFN_vkCreateDevice>(next_gipa(instance, c"vkCreateDevice".as_ptr()))
+        };
+        let Some(next_create) = lookup(instance_handle).or_else(|| lookup(vk::Instance::null()))
+        else {
             return vk::Result::ERROR_INITIALIZATION_FAILED;
         };
         let r = next_create(physical_device, info, alloc, out);
@@ -447,12 +556,7 @@ unsafe extern "system" fn create_device(
         });
         let get_device_queue2 = cast(next_gdpa(dev, c"vkGetDeviceQueue2".as_ptr()));
 
-        let instance_key = PHYSICAL_DEVICES
-            .lock()
-            .unwrap()
-            .iter()
-            .find(|(h, _)| *h == physical_device.as_raw())
-            .map(|p| p.1);
+        let mut gpu = (None, 0);
         let mut mem_props = vk::PhysicalDeviceMemoryProperties::default();
         let mut graphics_families = Vec::new();
         {
@@ -462,10 +566,9 @@ unsafe extern "system" fn create_device(
                     let props = inst
                         .instance
                         .get_physical_device_properties(physical_device);
-                    if props.vendor_id == 0x1002 {
-                        sensors::set_gpu(gpu_sysfs_path(inst, physical_device), props.device_id);
+                    if props.vendor_id == 0x1002 && !*DISABLED {
+                        gpu = (gpu_sysfs_path(inst, physical_device), props.device_id);
                     }
-                    sensors::start();
                     mem_props = inst
                         .instance
                         .get_physical_device_memory_properties(physical_device);
@@ -476,13 +579,13 @@ unsafe extern "system" fn create_device(
                         .map(|q| q.queue_flags.contains(vk::QueueFlags::GRAPHICS))
                         .collect();
                 }
-                None => eprintln!(
-                    "glimmerhud: GPU desconocida para la capa; overlay desactivado en este dispositivo"
-                ),
+                None => warn!("glimmerhud: unknown GPU for the layer; HUD off on this device"),
             }
         }
 
         let data = Device {
+            key: key(dev),
+            gpu,
             next_gdpa,
             device,
             set_loader_data,
@@ -503,11 +606,20 @@ unsafe extern "system" fn destroy_device(
 ) {
     unsafe {
         if let Some(d) = DEVICES.remove(key(device)) {
-            for sc in d.state.lock().unwrap().swapchains.iter_mut() {
-                if let Some(mut o) = sc.overlay.take() {
-                    o.destroy(&d.device);
+            {
+                let mut st = d.state.lock().unwrap();
+                let st = &mut *st;
+                for mut sc in st.swapchains.drain(..) {
+                    if let Some(mut o) = sc.overlay.take()
+                        && !o.destroy(&d.device)
+                    {
+                        st.cache.leak();
+                    }
                 }
+                st.cache.destroy(&d.device);
             }
+            // The game may exit right after: get the last frame times on disk.
+            stats::flush_log();
             (d.device.fp_v1_0().destroy_device)(device, alloc);
         }
     }
@@ -584,10 +696,15 @@ unsafe extern "system" fn create_swapchain(
             // We render into the images, so they must be usable as color attachments
             // (every surface supports this usage, the spec guarantees it).
             ours.image_usage |= vk::ImageUsageFlags::COLOR_ATTACHMENT;
+            // Views of every image are made up front, which needs memory bound to all of
+            // them; allocating it at creation is always a valid way to honor the flag.
+            ours.flags &= !vk::SwapchainCreateFlagsKHR::DEFERRED_MEMORY_ALLOCATION_EXT;
         }
         let mut r = next(device, &ours, alloc, out);
         let mut failed = unsupported;
-        if r != vk::Result::SUCCESS && ours.image_usage != ci.image_usage {
+        if r != vk::Result::SUCCESS
+            && (ours.image_usage != ci.image_usage || ours.flags != ci.flags)
+        {
             // A driver refused the extra usage anyway: create exactly what the game asked
             // for, without the HUD. The failed call already retired oldSwapchain, and a
             // retired swapchain must not be passed again.
@@ -599,14 +716,23 @@ unsafe extern "system" fn create_swapchain(
             failed = true;
         }
         if r == vk::Result::SUCCESS {
-            d.state.lock().unwrap().swapchains.push(Swapchain {
+            let mut st = d.state.lock().unwrap();
+            // A recreated swapchain (resize, alt-tab) keeps the old one's numbers, so the
+            // HUD neither blanks nor restarts its window.
+            let stats = st
+                .swapchains
+                .iter_mut()
+                .find(|s| s.handle == ci.old_swapchain.as_raw() && !ci.old_swapchain.is_null())
+                .map(|s| std::mem::replace(&mut s.stats, FrameStats::new()))
+                .unwrap_or_else(FrameStats::new);
+            st.swapchains.push(Swapchain {
                 handle: (*out).as_raw(),
                 format: ci.image_format,
                 color_space: ci.image_color_space,
                 extent: ci.image_extent,
                 overlay: None,
                 failed,
-                stats: FrameStats::new(),
+                stats,
             });
         }
         r
@@ -630,8 +756,10 @@ unsafe extern "system" fn destroy_swapchain(
                 .position(|s| s.handle == swapchain.as_raw())
             {
                 let sc = st.swapchains.swap_remove(i);
-                if let Some(mut o) = sc.overlay {
-                    o.destroy(&d.device);
+                if let Some(mut o) = sc.overlay
+                    && !o.destroy(&d.device)
+                {
+                    st.cache.leak();
                 }
             }
         }
@@ -656,13 +784,24 @@ unsafe extern "system" fn queue_present(
             let mut st = d.state.lock().unwrap();
             d.present_overlay(&mut st, queue, &*info)
         };
-        let Some((sem, swapchain)) = drawn else {
+        let Some(drawn) = drawn else {
             return present(queue, info);
         };
+        let swapchain = drawn.swapchain;
         // The HUD submit already waited on the game's semaphores; present waits on ours.
         let mut present_info = *info;
         present_info.wait_semaphore_count = 1;
-        present_info.p_wait_semaphores = &sem;
+        present_info.p_wait_semaphores = &drawn.semaphore;
+        // Keep the HUD inside the damage the app reports (incremental present, e.g. Zink).
+        let mut regions_storage = None;
+        let mut rects = Vec::new();
+        let mut region = vk::PresentRegionKHR::default();
+        if let Some(app) = head_present_regions(present_info.p_next) {
+            regions_storage = Some(with_hud_damage(app, drawn.area, &mut rects, &mut region));
+        }
+        if let Some(r) = regions_storage.as_ref() {
+            present_info.p_next = (r as *const vk::PresentRegionsKHR<'_>).cast();
+        }
         let r = present(queue, &present_info);
         if !matches!(
             r,
@@ -682,6 +821,54 @@ unsafe extern "system" fn queue_present(
         }
         r
     }
+}
+
+/// The app's VkPresentRegionsKHR, if it is the first struct of the present's pNext
+/// chain (the usual case; one further down is left alone, as the chain can't be copied).
+unsafe fn head_present_regions<'a>(p_next: *const c_void) -> Option<&'a vk::PresentRegionsKHR<'a>> {
+    let head = p_next as *const vk::BaseInStructure<'_>;
+    if head.is_null() || unsafe { (*head).s_type } != vk::StructureType::PRESENT_REGIONS_KHR {
+        return None;
+    }
+    Some(unsafe { &*(p_next as *const vk::PresentRegionsKHR<'_>) })
+}
+
+/// A copy of the app's (single-swapchain) present regions with the HUD band added.
+/// An empty rectangle list already means "whole image" and is kept as it is.
+unsafe fn with_hud_damage<'a>(
+    app: &'a vk::PresentRegionsKHR<'a>,
+    area: vk::Rect2D,
+    rects: &'a mut Vec<vk::RectLayerKHR>,
+    region: &'a mut vk::PresentRegionKHR<'a>,
+) -> vk::PresentRegionsKHR<'a> {
+    let mut out = vk::PresentRegionsKHR {
+        p_next: app.p_next,
+        swapchain_count: app.swapchain_count,
+        p_regions: app.p_regions,
+        ..Default::default()
+    };
+    if app.swapchain_count != 1 || app.p_regions.is_null() {
+        return out;
+    }
+    let r = unsafe { *app.p_regions };
+    if r.rectangle_count == 0 || r.p_rectangles.is_null() {
+        return out;
+    }
+    rects.extend_from_slice(unsafe {
+        std::slice::from_raw_parts(r.p_rectangles, r.rectangle_count as usize)
+    });
+    rects.push(vk::RectLayerKHR {
+        offset: area.offset,
+        extent: area.extent,
+        layer: 0,
+    });
+    *region = vk::PresentRegionKHR {
+        rectangle_count: rects.len() as u32,
+        p_rectangles: rects.as_ptr(),
+        ..Default::default()
+    };
+    out.p_regions = region;
+    out
 }
 
 fn device_hook(name: &CStr) -> vk::PFN_vkVoidFunction {
@@ -721,7 +908,12 @@ pub unsafe extern "system" fn glimmerhud_GetInstanceProcAddr(
         _ => {}
     }
     if instance == vk::Instance::null() {
-        return None;
+        // Layers above us look this up with a null instance (the loader docs' pattern,
+        // used by MangoHud and Mesa's overlay); returning null would fail vkCreateDevice.
+        return match n.to_bytes() {
+            b"vkCreateDevice" => void_fn!(create_device, vk::PFN_vkCreateDevice),
+            _ => None,
+        };
     }
     let gipa = instance_gipa(unsafe { key(instance) })?;
     let forwarded = unsafe { gipa(instance, name) };
@@ -767,6 +959,7 @@ mod tests {
     use super::*;
 
     static CREATE_CALLS: Mutex<Vec<(u32, u64)>> = Mutex::new(Vec::new());
+    static LAST_FLAGS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     static ACCEPT_COLOR_ATTACHMENT: std::sync::atomic::AtomicBool =
         std::sync::atomic::AtomicBool::new(true);
 
@@ -777,6 +970,7 @@ mod tests {
         out: *mut vk::SwapchainKHR,
     ) -> vk::Result {
         let info = unsafe { &*info };
+        LAST_FLAGS.store(info.flags.as_raw(), std::sync::atomic::Ordering::Relaxed);
         CREATE_CALLS
             .lock()
             .unwrap()
@@ -810,7 +1004,9 @@ mod tests {
             }
         }));
         DEVICES.insert(0x5CA1, d);
+        let deferred = vk::SwapchainCreateFlagsKHR::DEFERRED_MEMORY_ALLOCATION_EXT;
         let ci = vk::SwapchainCreateInfoKHR {
+            flags: deferred,
             image_usage: vk::ImageUsageFlags::TRANSFER_DST,
             old_swapchain: vk::SwapchainKHR::from_raw(0x01D),
             ..Default::default()
@@ -824,6 +1020,11 @@ mod tests {
         let mut out = vk::SwapchainKHR::null();
         assert_eq!(create(&mut out), vk::Result::SUCCESS);
         assert_eq!(*CREATE_CALLS.lock().unwrap(), [(both, 0x01D)]);
+        assert_eq!(
+            LAST_FLAGS.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "deferred allocation is dropped for the HUD"
+        );
 
         ACCEPT_COLOR_ATTACHMENT.store(false, std::sync::atomic::Ordering::Relaxed);
         let mut refused = vk::SwapchainKHR::null();
@@ -835,11 +1036,44 @@ mod tests {
                 (vk::ImageUsageFlags::TRANSFER_DST.as_raw(), 0)
             ]
         );
+        assert_eq!(
+            LAST_FLAGS.load(std::sync::atomic::Ordering::Relaxed),
+            deferred.as_raw(),
+            "the plain retry is exactly the game's request"
+        );
+
+        // Recreating from `out` carries its statistics over.
+        find_device(0x5CA1)
+            .unwrap()
+            .state
+            .lock()
+            .unwrap()
+            .swapchains[0]
+            .stats
+            .set_text_for_test("60 fps");
+        let ci2 = vk::SwapchainCreateInfoKHR {
+            old_swapchain: out,
+            ..ci
+        };
+        let mut recreated = vk::SwapchainKHR::null();
+        assert_eq!(
+            unsafe { create_swapchain(device, &ci2, std::ptr::null(), &mut recreated) },
+            vk::Result::SUCCESS
+        );
 
         let d = DEVICES.remove(0x5CA1).unwrap();
         let st = d.state.lock().unwrap();
         let failed: Vec<(u64, bool)> = st.swapchains.iter().map(|s| (s.handle, s.failed)).collect();
-        assert_eq!(failed, [(out.as_raw(), false), (refused.as_raw(), true)]);
+        assert_eq!(
+            failed,
+            [
+                (out.as_raw(), false),
+                (refused.as_raw(), true),
+                (recreated.as_raw(), true)
+            ]
+        );
+        let texts: Vec<&str> = st.swapchains.iter().map(|s| s.stats.hud_text()).collect();
+        assert_eq!(texts, ["", "", "60 fps"]);
     }
 
     unsafe extern "system" fn gipa_a(_: vk::Instance, _: *const c_char) -> vk::PFN_vkVoidFunction {
@@ -854,6 +1088,8 @@ mod tests {
 
     fn fake_device() -> Device {
         Device {
+            key: 0,
+            gpu: (None, 0),
             next_gdpa: gdpa_none,
             device: unsafe { ash::Device::load_with(|_| std::ptr::null(), vk::Device::null()) },
             set_loader_data: None,
@@ -861,10 +1097,7 @@ mod tests {
             get_device_queue2: None,
             mem_props: Default::default(),
             graphics_families: Vec::new(),
-            state: Mutex::new(DeviceState {
-                queue_families: Vec::new(),
-                swapchains: Vec::new(),
-            }),
+            state: Mutex::new(DeviceState::default()),
         }
     }
 
@@ -985,6 +1218,112 @@ mod tests {
         assert!(find_device(0xD1).is_some());
         assert!(find_device(0xD2).is_none());
         assert!(DEVICES.remove(0xD1).is_some());
+    }
+
+    #[test]
+    fn process_names_and_blacklist() {
+        let name = |c: &[u8]| process_name(c);
+        assert_eq!(
+            name(b"/usr/bin/gamescope\0-W\0w1920\0"),
+            Some("gamescope".into())
+        );
+        assert_eq!(name(b"vkcube\0"), Some("vkcube".into()));
+        assert_eq!(
+            name(b"/opt/wine/bin/wine64-preloader\0C:\\Games\\EA\\EADesktop.exe\0"),
+            Some("eadesktop.exe".into())
+        );
+        assert_eq!(
+            name(b"Z:\\home\\u\\Game\\game.exe\0-dx12\0"),
+            Some("game.exe".into())
+        );
+        assert_eq!(name(b"wine\0"), None);
+        assert_eq!(name(b""), None);
+        for n in ["gamescope", "steamwebhelper", "eadesktop.exe"] {
+            assert!(BLACKLIST.contains(&n), "{n}");
+        }
+        assert!(!BLACKLIST.contains(&"game.exe"));
+        assert!(
+            BLACKLIST.windows(2).all(|w| w[0] < w[1]),
+            "sorted, no duplicates"
+        );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri gives each function-pointer cast its own address")]
+    fn null_instance_answers_create_device() {
+        let ours = void_fn!(create_device, vk::PFN_vkCreateDevice);
+        let got = unsafe {
+            glimmerhud_GetInstanceProcAddr(vk::Instance::null(), c"vkCreateDevice".as_ptr())
+        };
+        assert_eq!(addr(got), addr(ours));
+        let none = unsafe {
+            glimmerhud_GetInstanceProcAddr(vk::Instance::null(), c"vkQueuePresentKHR".as_ptr())
+        };
+        assert!(none.is_none());
+    }
+
+    #[test]
+    fn hud_band_joins_app_damage() {
+        let area = vk::Rect2D {
+            offset: vk::Offset2D { x: 0, y: 10 },
+            extent: vk::Extent2D {
+                width: 1920,
+                height: 24,
+            },
+        };
+        let app_rect = vk::RectLayerKHR {
+            offset: vk::Offset2D { x: 100, y: 200 },
+            extent: vk::Extent2D {
+                width: 50,
+                height: 60,
+            },
+            layer: 0,
+        };
+        let app_region = vk::PresentRegionKHR {
+            rectangle_count: 1,
+            p_rectangles: &app_rect,
+            ..Default::default()
+        };
+        let tail = vk::BaseInStructure::default();
+        let app = vk::PresentRegionsKHR {
+            p_next: (&tail as *const vk::BaseInStructure<'_>).cast(),
+            swapchain_count: 1,
+            p_regions: &app_region,
+            ..Default::default()
+        };
+        let head =
+            unsafe { head_present_regions((&app as *const vk::PresentRegionsKHR<'_>).cast()) };
+        assert!(head.is_some());
+        assert!(unsafe { head_present_regions(std::ptr::null()) }.is_none());
+        assert!(
+            unsafe { head_present_regions((&tail as *const vk::BaseInStructure<'_>).cast()) }
+                .is_none()
+        );
+
+        let mut rects = Vec::new();
+        let mut region = vk::PresentRegionKHR::default();
+        let out = unsafe { with_hud_damage(&app, area, &mut rects, &mut region) };
+        assert_eq!(out.p_next, app.p_next, "the rest of the chain is kept");
+        let r = unsafe { *out.p_regions };
+        let got = unsafe { std::slice::from_raw_parts(r.p_rectangles, r.rectangle_count as usize) };
+        let flat: Vec<(i32, i32, u32, u32)> = got
+            .iter()
+            .map(|g| (g.offset.x, g.offset.y, g.extent.width, g.extent.height))
+            .collect();
+        assert_eq!(flat, [(100, 200, 50, 60), (0, 10, 1920, 24)]);
+
+        // No rectangles means "whole image": left alone.
+        let whole = vk::PresentRegionKHR::default();
+        let app_whole = vk::PresentRegionsKHR {
+            swapchain_count: 1,
+            p_regions: &whole,
+            ..Default::default()
+        };
+        let mut rects = Vec::new();
+        let mut region = vk::PresentRegionKHR::default();
+        let out = unsafe { with_hud_damage(&app_whole, area, &mut rects, &mut region) };
+        assert_eq!(out.p_regions, app_whole.p_regions);
+        assert!(rects.is_empty());
     }
 
     #[test]

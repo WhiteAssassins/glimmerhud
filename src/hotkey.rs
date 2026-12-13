@@ -123,7 +123,7 @@ impl Hotkey {
                 match code {
                     Some(i) => keycodes.push(min + i as u8),
                     None => {
-                        eprintln!("glimmerhud: tecla desconocida en toggle_key: {name}");
+                        warn!("glimmerhud: unknown key in toggle_key: {name}");
                         ok = false;
                         break;
                     }

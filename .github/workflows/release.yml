@@ -1,40 +1,139 @@
 name: Release
 
+# On a version tag: build the Debian (amd64 + i386), Arch and Flatpak packages, attach them
+# to the GitHub release and publish signed pacman/apt/Flatpak repositories on GitHub Pages.
+# The repositories need the GPG_PRIVATE_KEY secret (an unprotected signing key); without it
+# only the release assets are published.
+
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
 
 permissions:
   contents: write
+  pages: write
+  id-token: write
+
+env:
+  CARGO_TERM_COLOR: always
 
 jobs:
-  release:
+  version:
     runs-on: ubuntu-latest
-    env:
-      TAG: ${{ github.ref_name }}
-      GH_TOKEN: ${{ github.token }}
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        name: Check the tag matches Cargo.toml
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "Tag $GITHUB_REF_NAME does not match Cargo.toml version $version"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  deb:
+    needs: version
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Install build dependencies
-        run: sudo apt-get update && sudo apt-get install -y glslang-tools
-
-      - name: Check the tag matches Cargo.toml
-        run: |
-          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-          if [ "$TAG" != "v$version" ]; then
-            echo "Tag $TAG does not match Cargo.toml version $version"
-            exit 1
-          fi
-          echo "VERSION=$version" >> "$GITHUB_ENV"
-
+        with:
+          targets: i686-unknown-linux-gnu
+      - run: sudo apt-get update && sudo apt-get install -y glslang-tools gcc-multilib
       - run: cargo test --release --locked
+      - run: packaging/debian/build-deb.sh amd64
+      - run: packaging/debian/build-deb.sh i386
+      - run: for d in glimmerhud_*.deb; do dpkg-deb --info "$d"; dpkg-deb --contents "$d"; done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: deb
+          path: glimmerhud_*.deb
 
-      - name: Build the .deb
+  arch:
+    needs: version
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    steps:
+      - name: Install build dependencies
         run: |
-          packaging/debian/build-deb.sh
-          sha256sum glimmerhud_*.deb > SHA256SUMS
+          printf '\n[multilib]\nInclude = /etc/pacman.d/mirrorlist\n' >> /etc/pacman.conf
+          pacman -Syu --noconfirm --needed rust lib32-rust-libs glslang lib32-glibc lib32-gcc-libs
+      - uses: actions/checkout@v4
+      - name: Build with the PKGBUILD
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          useradd -m builder
+          mkdir /build
+          tar --exclude=./.git -C "$GITHUB_WORKSPACE" --transform "s,^\.,glimmerhud-$VERSION," \
+            -czf "/build/glimmerhud-$VERSION.tar.gz" .
+          sed -e "s|^pkgver=.*|pkgver=$VERSION|" \
+              -e "s|^source=.*|source=(\"glimmerhud-$VERSION.tar.gz\")|" \
+              -e "s|^sha256sums=.*|sha256sums=('SKIP')|" \
+              packaging/arch/PKGBUILD > /build/PKGBUILD
+          chown -R builder /build
+          su builder -c "cd /build && makepkg --noconfirm"
+          mkdir -p out && cp /build/*.pkg.tar.zst out/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: arch
+          path: out/*.pkg.tar.zst
 
+  flatpak:
+    needs: version
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/flathub-infra/flatpak-github-actions:freedesktop-26.08
+      options: --privileged
+    env:
+      GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Import the signing key
+        if: env.GPG_PRIVATE_KEY != ''
+        run: |
+          export GNUPGHOME="$RUNNER_TEMP/gnupg"
+          mkdir -p "$GNUPGHOME" && chmod 700 "$GNUPGHOME"
+          printf '%s\n' "$GPG_PRIVATE_KEY" | gpg --batch --import
+          echo "GNUPGHOME=$GNUPGHOME" >> "$GITHUB_ENV"
+          echo "KEY=$(gpg --list-secret-keys --with-colons | awk -F: '/^fpr/{print $10; exit}')" >> "$GITHUB_ENV"
+      - name: Build the extension
+        run: |
+          flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+          sign=""
+          [ -n "${KEY:-}" ] && sign="--gpg-sign=$KEY --gpg-homedir=$GNUPGHOME"
+          flatpak-builder --user --install-deps-from=flathub --force-clean $sign \
+            --repo=flatpak-repo build-dir packaging/flatpak/org.freedesktop.Platform.VulkanLayer.glimmerhud.yml
+          flatpak build-update-repo $sign --generate-static-deltas flatpak-repo
+          flatpak build-bundle --runtime flatpak-repo \
+            "glimmerhud-${{ needs.version.outputs.version }}-x86_64.flatpak" \
+            org.freedesktop.Platform.VulkanLayer.glimmerhud 26.08
+          tar -cf flatpak-repo.tar flatpak-repo
+      - uses: actions/upload-artifact@v4
+        with:
+          name: flatpak
+          path: |
+            glimmerhud-*.flatpak
+            flatpak-repo.tar
+
+  release-assets:
+    if: github.ref_type == 'tag'
+    needs: [version, deb, arch, flatpak]
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.ref_name }}
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
       - name: Release notes from CHANGELOG.md
         run: |
           awk -v v="$VERSION" '
@@ -42,9 +141,67 @@ jobs:
             found { print }
           ' CHANGELOG.md > notes.md
           test -s notes.md || echo "glimmerhud $VERSION" > notes.md
-
       - name: Create or update the GitHub release
         run: |
+          cd dist
+          rm -f flatpak-repo.tar
+          sha256sum * > SHA256SUMS
           gh release view "$TAG" > /dev/null 2>&1 ||
-            gh release create "$TAG" --title "glimmerhud $VERSION" --notes-file notes.md --verify-tag
-          gh release upload "$TAG" glimmerhud_*.deb SHA256SUMS --clobber
+            gh release create "$TAG" --title "glimmerhud $VERSION" --notes-file ../notes.md --verify-tag
+          gh release upload "$TAG" * --clobber
+
+  pages:
+    needs: [version, deb, arch, flatpak]
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    env:
+      GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - name: Check the signing key
+        id: key
+        run: |
+          if [ -z "$GPG_PRIVATE_KEY" ]; then
+            echo "::warning::GPG_PRIVATE_KEY is not set: the package repositories were not published."
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@v4
+        if: steps.key.outputs.ok == 'true'
+      - uses: actions/download-artifact@v4
+        if: steps.key.outputs.ok == 'true'
+        with:
+          path: dist
+      - name: Build the signed repositories
+        if: steps.key.outputs.ok == 'true'
+        run: |
+          sudo apt-get update && sudo apt-get install -y apt-utils
+          printf '%s\n' "$GPG_PRIVATE_KEY" | gpg --batch --import
+          key=$(gpg --list-secret-keys --with-colons | awk -F: '/^fpr/{print $10; exit}')
+          REPO_ADD_IMAGE=archlinux:base packaging/repo/pacman-repo.sh dist/arch site/arch "$key"
+          packaging/repo/apt-repo.sh dist/deb site/debian "$key"
+          mkdir -p site/flatpak && tar -xf dist/flatpak/flatpak-repo.tar -C site/flatpak
+          mv site/flatpak/flatpak-repo site/flatpak/repo
+          gpg --export "$key" > site/glimmerhud.gpg
+          gpg --armor --export "$key" > site/glimmerhud.asc
+          cat > site/glimmerhud.flatpakrepo <<EOF
+          [Flatpak Repo]
+          Title=glimmerhud
+          Url=https://whiteassassins.github.io/glimmerhud/flatpak/repo/
+          Homepage=https://github.com/WhiteAssassins/glimmerhud
+          Comment=glimmerhud Vulkan layer for Flatpak apps
+          GPGKey=$(base64 -w0 site/glimmerhud.gpg)
+          EOF
+          sed -i 's/^ *//' site/glimmerhud.flatpakrepo
+          sed -e "s/@FINGERPRINT@/$key/g" -e "s/@VERSION@/$VERSION/g" packaging/repo/index.html > site/index.html
+          touch site/.nojekyll
+      - uses: actions/upload-pages-artifact@v3
+        if: steps.key.outputs.ok == 'true'
+        with:
+          path: site
+      - id: deploy
+        if: steps.key.outputs.ok == 'true'
+        uses: actions/deploy-pages@v4
