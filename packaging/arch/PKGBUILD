@@ -23,6 +23,11 @@ build() {
     cd "$pkgbase-$pkgver"
     export RUSTUP_TOOLCHAIN=stable
     export CARGO_TARGET_DIR=target
+    if [ ! -d "$(rustc --print target-libdir --target i686-unknown-linux-gnu)" ]; then
+        echo "The 32-bit Rust standard library is missing: install lib32-rust-libs" \
+             "(with the rust package) or run: rustup target add i686-unknown-linux-gnu" >&2
+        return 1
+    fi
     cargo build --frozen --release
     cargo build --frozen --release --target i686-unknown-linux-gnu
 }

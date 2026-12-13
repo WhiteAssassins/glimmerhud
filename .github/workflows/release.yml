@@ -23,8 +23,20 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.v.outputs.version }}
+      has_key: ${{ steps.key.outputs.has_key }}
     steps:
       - uses: actions/checkout@v4
+      - id: key
+        name: Is the signing key set?
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+        run: |
+          if [ -n "$GPG_PRIVATE_KEY" ]; then
+            echo "has_key=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::GPG_PRIVATE_KEY is not set: the package repositories won't be published."
+            echo "has_key=false" >> "$GITHUB_OUTPUT"
+          fi
       - id: v
         name: Check the tag matches Cargo.toml
         run: |
@@ -61,6 +73,8 @@ jobs:
       - name: Install build dependencies
         run: |
           printf '\n[multilib]\nInclude = /etc/pacman.d/mirrorlist\n' >> /etc/pacman.conf
+          # pacman 7's download sandbox (landlock) can fail inside Docker.
+          sed -i '/^\[options\]/a DisableSandbox' /etc/pacman.conf
           pacman -Syu --noconfirm --needed rust lib32-rust-libs glslang lib32-glibc lib32-gcc-libs
       - uses: actions/checkout@v4
       - name: Build with the PKGBUILD
@@ -133,6 +147,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: dist
+          pattern: "{deb,arch,flatpak}"
           merge-multiple: true
       - name: Release notes from CHANGELOG.md
         run: |
@@ -151,8 +166,12 @@ jobs:
           gh release upload "$TAG" * --clobber
 
   pages:
+    if: needs.version.outputs.has_key == 'true'
     needs: [version, deb, arch, flatpak]
     runs-on: ubuntu-latest
+    concurrency:
+      group: pages
+      cancel-in-progress: false
     environment:
       name: github-pages
       url: ${{ steps.deploy.outputs.page_url }}
@@ -160,23 +179,12 @@ jobs:
       GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
       VERSION: ${{ needs.version.outputs.version }}
     steps:
-      - name: Check the signing key
-        id: key
-        run: |
-          if [ -z "$GPG_PRIVATE_KEY" ]; then
-            echo "::warning::GPG_PRIVATE_KEY is not set: the package repositories were not published."
-            echo "ok=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "ok=true" >> "$GITHUB_OUTPUT"
-          fi
       - uses: actions/checkout@v4
-        if: steps.key.outputs.ok == 'true'
       - uses: actions/download-artifact@v4
-        if: steps.key.outputs.ok == 'true'
         with:
           path: dist
+          pattern: "{deb,arch,flatpak}"
       - name: Build the signed repositories
-        if: steps.key.outputs.ok == 'true'
         run: |
           sudo apt-get update && sudo apt-get install -y apt-utils
           printf '%s\n' "$GPG_PRIVATE_KEY" | gpg --batch --import
@@ -199,9 +207,7 @@ jobs:
           sed -e "s/@FINGERPRINT@/$key/g" -e "s/@VERSION@/$VERSION/g" packaging/repo/index.html > site/index.html
           touch site/.nojekyll
       - uses: actions/upload-pages-artifact@v3
-        if: steps.key.outputs.ok == 'true'
         with:
           path: site
       - id: deploy
-        if: steps.key.outputs.ok == 'true'
         uses: actions/deploy-pages@v4
